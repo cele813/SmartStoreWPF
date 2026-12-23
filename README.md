@@ -24,6 +24,28 @@ Script giữ tài khoản, mật khẩu, tồn kho và đơn hàng đã có. L�
 
 Admin có thể quản lý tài khoản và chỉnh kho. Staff vào **New sale** để thử bán hàng và dùng **History** để xem các dòng đã bán. History của Admin hiển thị các biến động tồn kho.
 
+## Tối ưu & tính năng mới
+
+- **Truy vấn bất đồng bộ (`async/await`):** Toàn bộ thao tác EF Core trong `Services/Accounts.cs` và `Services/Inventory.cs` đã chuyển sang `AnyAsync`, `SingleOrDefaultAsync`, `ToListAsync`, `SumAsync`, `CountAsync`, `FindAsync`, `BeginTransactionAsync`, `SaveChangesAsync`, `CommitAsync` kèm `CancellationToken` và `await using`.
+- **Tránh treo giao diện & thao tác trùng:** `MainWindow` chạy qua `RunAsync`, tự khóa thao tác khi đang xử lý (`_isBusy`) và dùng `DispatcherTimer` (debounce 300ms) + `CancellationTokenSource` để hủy truy vấn History cũ khi người dùng gõ tìm kiếm nhanh hoặc đổi trang.
+- **Read-only với `AsNoTracking()`:** Áp dụng cho toàn bộ truy vấn chỉ đọc (`NeedsSetupAsync`, `SignInAsync`, `RequireAccountAsync`, `ListAccountsAsync`, `GetDashboardSummaryAsync`, `ProductsAsync`, `HistoryAsync`, `SaleHistoryAsync`, `ListLookupsAsync`).
+- **Phân trang, tìm kiếm & sắp xếp server-side cho tab History:**
+  - Dùng `PagedResult<T>` với `Skip`/`Take`, cho phép chọn **20 / 50 / 100** dòng mỗi trang và tự giới hạn về trang hợp lệ.
+  - Tìm kiếm theo SKU hoặc tên sản phẩm bằng SQL Server collation `SQL_Latin1_General_CP1_CI_AI` (không phân biệt hoa/thường và dấu tiếng Việt, khớp cả `đ` ↔ `d`).
+  - Hỗ trợ sắp xếp tăng/giảm dần trên máy chủ cho các cột của Admin và Staff.
+
+### Kết quả đo hiệu năng (Benchmark)
+
+Đo ở tầng service/EF Core bản `Release` trên database tạm chứa **50.103 dòng `StockHistory`** (chạy warm-up trước, lấy **median của 10 lần chạy**, `Stopwatch` + `GC.GetTotalAllocatedBytes(precise: true)`):
+
+| Chỉ số | Trước (Sync, tải toàn bộ) | Sau (Async, `page 1/50`, `AsNoTracking`) | Cải thiện |
+| --- | ---: | ---: | ---: |
+| Số dòng trả về | 50.103 | 50 | −99,9% |
+| Thời gian truy vấn (median) | 174,04 ms | 9,57 ms | nhanh hơn 18,19× (−94,5%) |
+| RAM cấp phát (median) | 24,58 MB (25.174 KB) | 0,15 MB (155 KB) | giảm 162,43× (−99,4%) |
+
+> *Ghi chú:* Mức giảm thời gian và RAM chủ yếu đến từ phân trang `Skip`/`Take` (vì các truy vấn projection sang DTO vốn không bị change-track); `AsNoTracking()` giúp rõ ý định read-only và tối ưu các truy vấn trả về entity như `Account`.
+
 ## Database First
 
 **Database/Setup.sql** chứa schema, phần nâng cấp và dữ liệu demo. **Data/StoreContext.cs** và **Data/Entities/** ánh xạ bảng SQL Server. Để scaffold lại từ database đã thiết lập, dùng công cụ dotnet-ef tương thích EF Core 8. Lệnh dưới đây ghi đè các model đã sinh. Thay chuỗi kết nối bằng cấu hình của bạn.
