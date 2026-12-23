@@ -166,20 +166,36 @@
                         <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,10">
                             <Label Content="Tìm kiếm" Target="{Binding ElementName=historyGridSearch}" VerticalAlignment="Center"/>
                             <TextBox x:Name="historyGridSearch" Width="240" MaxLength="120"
-                                     TextChanged="TableSearch_TextChanged"/>
+                                     TextChanged="HistorySearch_TextChanged"/>
+                            <TextBlock x:Name="historyLoadingText" Margin="12,0,0,0" VerticalAlignment="Center"
+                                       Foreground="#5A6B82"/>
                         </StackPanel>
-                    <DataGrid x:Name="historyGrid" Sorting="DataGrid_Sorting">
+                        <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Label Content="Dòng / trang" Target="{Binding ElementName=historyPageSize}" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="historyPageSize" Width="72" Margin="0,0,12,0" SelectedIndex="1"
+                                          SelectionChanged="HistoryPageSize_Changed">
+                                    <ComboBoxItem Content="20"/>
+                                    <ComboBoxItem Content="50"/>
+                                    <ComboBoxItem Content="100"/>
+                                </ComboBox>
+                                <Button x:Name="historyPrevButton" Content="Trang trước" Click="HistoryPrev_Click" Margin="0,0,8,0"/>
+                                <Button x:Name="historyNextButton" Content="Trang sau" Click="HistoryNext_Click" Margin="0"/>
+                            </StackPanel>
+                            <TextBlock x:Name="historyPageInfo" VerticalAlignment="Center" Foreground="#163353"/>
+                        </DockPanel>
+                    <DataGrid x:Name="historyGrid" Sorting="HistoryGrid_Sorting">
                         <DataGrid.Columns>
-                            <DataGridTextColumn Header="Thời gian" Binding="{Binding LocalTime, StringFormat=g}" Width="*"/>
-                            <DataGridTextColumn Header="SKU" Binding="{Binding Sku}" Width="*"/>
-                            <DataGridTextColumn Header="Sản phẩm" Binding="{Binding Product}" Width="*"/>
-                            <DataGridTextColumn x:Name="historyChangeColumn" Header="Thay đổi" Binding="{Binding QuantityChange}" Width="*"/>
-                            <DataGridTextColumn x:Name="historySoldColumn" Header="Số lượng bán" Binding="{Binding QuantitySold}" Width="*" Visibility="Collapsed"/>
-                            <DataGridTextColumn x:Name="historyBalanceColumn" Header="Tồn sau" Binding="{Binding BalanceAfter}" Width="*"/>
-                            <DataGridTextColumn Header="Ghi chú" Binding="{Binding Reason}" Width="*"/>
-                            <DataGridTextColumn Header="Người thực hiện" Binding="{Binding Username}" Width="*"/>
-                            <DataGridTextColumn x:Name="historyChangeIdColumn" Header="Mã thay đổi" Binding="{Binding Id}" Width="*"/>
-                            <DataGridTextColumn x:Name="historySaleIdColumn" Header="Mã đơn" Binding="{Binding SaleId}" Width="*" Visibility="Collapsed"/>
+                            <DataGridTextColumn Header="Thời gian" Binding="{Binding LocalTime, StringFormat=g}" SortMemberPath="LocalTime" Width="*"/>
+                            <DataGridTextColumn Header="SKU" Binding="{Binding Sku}" SortMemberPath="Sku" Width="*"/>
+                            <DataGridTextColumn Header="Sản phẩm" Binding="{Binding Product}" SortMemberPath="Product" Width="*"/>
+                            <DataGridTextColumn x:Name="historyChangeColumn" Header="Thay đổi" Binding="{Binding QuantityChange}" SortMemberPath="QuantityChange" Width="*"/>
+                            <DataGridTextColumn x:Name="historySoldColumn" Header="Số lượng bán" Binding="{Binding QuantitySold}" SortMemberPath="QuantitySold" Width="*" Visibility="Collapsed"/>
+                            <DataGridTextColumn x:Name="historyBalanceColumn" Header="Tồn sau" Binding="{Binding BalanceAfter}" SortMemberPath="BalanceAfter" Width="*"/>
+                            <DataGridTextColumn Header="Ghi chú" Binding="{Binding Reason}" SortMemberPath="Reason" Width="*"/>
+                            <DataGridTextColumn Header="Người thực hiện" Binding="{Binding Username}" SortMemberPath="Username" Width="*"/>
+                            <DataGridTextColumn x:Name="historyChangeIdColumn" Header="Mã thay đổi" Binding="{Binding Id}" SortMemberPath="Id" Width="*"/>
+                            <DataGridTextColumn x:Name="historySaleIdColumn" Header="Mã đơn" Binding="{Binding SaleId}" SortMemberPath="SaleId" Width="*" Visibility="Collapsed"/>
                         </DataGrid.Columns>
                     </DataGrid>
                     </DockPanel>

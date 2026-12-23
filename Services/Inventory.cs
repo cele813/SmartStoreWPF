@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using StoreManagement.Data;
 using StoreManagement.Data.Entities;
 
@@ -16,6 +17,10 @@ internal sealed record SaleHistoryRow(DateTime SoldAtUtc, string Sku, string Pro
 {
     public DateTime LocalTime => DateTime.SpecifyKind(SoldAtUtc, DateTimeKind.Utc).ToLocalTime();
 }
+internal sealed record PagedResult<T>(IReadOnlyList<T> Items, int TotalCount, int Page, int PageSize)
+{
+    public int TotalPages => Math.Max(1, (int)Math.Ceiling(TotalCount / (double)PageSize));
+}
 
 internal sealed record CartLine(int ProductId, string Product, int Quantity, decimal UnitPrice)
 {
@@ -27,65 +32,155 @@ internal sealed record DashboardSummary(decimal Revenue, int ProductCount, int C
 internal sealed partial class StoreSession
 {
     private const decimal MaxMoney = 9999999999999999.99m;
+    private const string SearchCollation = "SQL_Latin1_General_CP1_CI_AI";
 
-    public DashboardSummary GetDashboardSummary()
+    public async Task<DashboardSummary> GetDashboardSummaryAsync(CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        RequireAccount(db, adminOnly: true);
+        await using var db = StoreDatabase.Open();
+        await RequireAccountAsync(db, adminOnly: true, ct);
 
-        return new DashboardSummary(
-            db.Sales.Sum(s => (decimal?)s.Total) ?? 0m,
-            db.Products.Count(p => p.IsActive),
-            db.Categories.Count(),
-            db.Suppliers.Count());
+        decimal revenue = await db.Sales.AsNoTracking().SumAsync(s => (decimal?)s.Total, ct) ?? 0m;
+        int productCount = await db.Products.AsNoTracking().CountAsync(p => p.IsActive, ct);
+        int categoryCount = await db.Categories.AsNoTracking().CountAsync(ct);
+        int supplierCount = await db.Suppliers.AsNoTracking().CountAsync(ct);
+
+        return new DashboardSummary(revenue, productCount, categoryCount, supplierCount);
     }
 
-    public List<ProductRow> Products()
+    public async Task<List<ProductRow>> ProductsAsync(CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        RequireAccount(db);
-        return db.Products.Where(p => p.IsActive).OrderBy(p => p.Name).ThenBy(p => p.Id)
+        await using var db = StoreDatabase.Open();
+        await RequireAccountAsync(db, ct: ct);
+        return await db.Products.AsNoTracking()
+            .Where(p => p.IsActive)
+            .OrderBy(p => p.Name).ThenBy(p => p.Id)
             .Select(p => new ProductRow(p.Id, p.Sku, p.Name, p.CategoryId, p.Category.Name,
-                p.SupplierId, p.Supplier.Name, p.UnitPrice, p.StockQuantity)).ToList();
+                p.SupplierId, p.Supplier.Name, p.UnitPrice, p.StockQuantity))
+            .ToListAsync(ct);
     }
 
-    public List<HistoryRow> History()
+    public async Task<PagedResult<HistoryRow>> HistoryAsync(int page, int pageSize,
+        string? search = null, string? sortBy = null, bool sortDesc = true, CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        RequireAccount(db, adminOnly: true);
-        return db.StockHistories.OrderByDescending(h => h.Id)
+        page = Math.Max(1, page);
+        pageSize = Math.Clamp(pageSize, 10, 200);
+
+        await using var db = StoreDatabase.Open();
+        await RequireAccountAsync(db, adminOnly: true, ct);
+
+        var query = db.StockHistories.AsNoTracking();
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            string term = search.Trim();
+            query = query.Where(h =>
+                EF.Functions.Collate(h.Product.Name, SearchCollation).Contains(term) ||
+                EF.Functions.Collate(h.Product.Sku, SearchCollation).Contains(term));
+        }
+
+        int total = await query.CountAsync(ct);
+        int totalPages = Math.Max(1, (int)Math.Ceiling(total / (double)pageSize));
+        if (page > totalPages)
+            page = totalPages;
+
+        var ordered = (sortBy, sortDesc) switch
+        {
+            ("LocalTime", false) => query.OrderBy(h => h.ChangedAtUtc).ThenBy(h => h.Id),
+            ("LocalTime", true) => query.OrderByDescending(h => h.ChangedAtUtc).ThenByDescending(h => h.Id),
+            ("Sku", false) => query.OrderBy(h => h.Product.Sku).ThenByDescending(h => h.Id),
+            ("Sku", true) => query.OrderByDescending(h => h.Product.Sku).ThenByDescending(h => h.Id),
+            ("Product", false) => query.OrderBy(h => h.Product.Name).ThenByDescending(h => h.Id),
+            ("Product", true) => query.OrderByDescending(h => h.Product.Name).ThenByDescending(h => h.Id),
+            ("QuantityChange", false) => query.OrderBy(h => h.QuantityChange).ThenByDescending(h => h.Id),
+            ("QuantityChange", true) => query.OrderByDescending(h => h.QuantityChange).ThenByDescending(h => h.Id),
+            ("BalanceAfter", false) => query.OrderBy(h => h.BalanceAfter).ThenByDescending(h => h.Id),
+            ("BalanceAfter", true) => query.OrderByDescending(h => h.BalanceAfter).ThenByDescending(h => h.Id),
+            ("Reason", false) => query.OrderBy(h => h.Reason).ThenByDescending(h => h.Id),
+            ("Reason", true) => query.OrderByDescending(h => h.Reason).ThenByDescending(h => h.Id),
+            ("Username", false) => query.OrderBy(h => h.Account.Username).ThenByDescending(h => h.Id),
+            ("Username", true) => query.OrderByDescending(h => h.Account.Username).ThenByDescending(h => h.Id),
+            ("Id", false) => query.OrderBy(h => h.Id),
+            _ => query.OrderByDescending(h => h.Id)
+        };
+
+        var items = await ordered
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
             .Select(h => new HistoryRow(h.Id, h.ChangedAtUtc, h.Product.Sku, h.Product.Name,
-                h.QuantityChange, h.BalanceAfter, h.Reason, h.Account.Username, h.SaleId)).ToList();
+                h.QuantityChange, h.BalanceAfter, h.Reason, h.Account.Username, h.SaleId))
+            .ToListAsync(ct);
+
+        return new PagedResult<HistoryRow>(items, total, page, pageSize);
     }
 
-    public List<SaleHistoryRow> SaleHistory()
+    public async Task<PagedResult<SaleHistoryRow>> SaleHistoryAsync(int page, int pageSize,
+        string? search = null, string? sortBy = null, bool sortDesc = true, CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        var account = RequireAccount(db);
+        page = Math.Max(1, page);
+        pageSize = Math.Clamp(pageSize, 10, 200);
+
+        await using var db = StoreDatabase.Open();
+        var account = await RequireAccountAsync(db, ct: ct);
         if (account.Role != Accounts.Staff)
             throw new StoreRuleException("Lịch sử bán hàng dành cho tài khoản Staff.");
-        return db.SaleLines.OrderByDescending(line => line.SaleId).ThenBy(line => line.Id)
+
+        var query = db.SaleLines.AsNoTracking();
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            string term = search.Trim();
+            query = query.Where(line =>
+                EF.Functions.Collate(line.Product.Name, SearchCollation).Contains(term) ||
+                EF.Functions.Collate(line.Product.Sku, SearchCollation).Contains(term));
+        }
+
+        int total = await query.CountAsync(ct);
+        int totalPages = Math.Max(1, (int)Math.Ceiling(total / (double)pageSize));
+        if (page > totalPages)
+            page = totalPages;
+
+        var ordered = (sortBy, sortDesc) switch
+        {
+            ("LocalTime", false) => query.OrderBy(l => l.Sale.SoldAtUtc).ThenBy(l => l.Id),
+            ("LocalTime", true) => query.OrderByDescending(l => l.Sale.SoldAtUtc).ThenBy(l => l.Id),
+            ("Sku", false) => query.OrderBy(l => l.Product.Sku).ThenByDescending(l => l.SaleId).ThenBy(l => l.Id),
+            ("Sku", true) => query.OrderByDescending(l => l.Product.Sku).ThenByDescending(l => l.SaleId).ThenBy(l => l.Id),
+            ("Product", false) => query.OrderBy(l => l.Product.Name).ThenByDescending(l => l.SaleId).ThenBy(l => l.Id),
+            ("Product", true) => query.OrderByDescending(l => l.Product.Name).ThenByDescending(l => l.SaleId).ThenBy(l => l.Id),
+            ("QuantitySold", false) => query.OrderBy(l => l.Quantity).ThenByDescending(l => l.SaleId).ThenBy(l => l.Id),
+            ("QuantitySold", true) => query.OrderByDescending(l => l.Quantity).ThenByDescending(l => l.SaleId).ThenBy(l => l.Id),
+            ("Username", false) => query.OrderBy(l => l.Sale.Cashier.Username).ThenByDescending(l => l.SaleId).ThenBy(l => l.Id),
+            ("Username", true) => query.OrderByDescending(l => l.Sale.Cashier.Username).ThenByDescending(l => l.SaleId).ThenBy(l => l.Id),
+            ("SaleId", false) => query.OrderBy(l => l.SaleId).ThenBy(l => l.Id),
+            _ => query.OrderByDescending(l => l.SaleId).ThenBy(l => l.Id)
+        };
+
+        var items = await ordered
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
             .Select(line => new SaleHistoryRow(line.Sale.SoldAtUtc, line.Product.Sku,
                 line.Product.Name, line.Quantity,
                 line.Sale.StockHistories.Where(h => h.ProductId == line.ProductId)
                     .OrderByDescending(h => h.Id).Select(h => h.Reason).FirstOrDefault() ?? "Bán hàng",
                 line.Sale.Cashier.Username, line.SaleId))
-            .ToList();
+            .ToListAsync(ct);
+
+        return new PagedResult<SaleHistoryRow>(items, total, page, pageSize);
     }
 
-    public List<LookupRow> ListLookups(bool suppliers)
+    public async Task<List<LookupRow>> ListLookupsAsync(bool suppliers, CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        RequireAccount(db, adminOnly: true);
+        await using var db = StoreDatabase.Open();
+        await RequireAccountAsync(db, adminOnly: true, ct);
         return suppliers
-            ? db.Suppliers.OrderBy(s => s.Name).Select(s => new LookupRow(s.Id, s.Name, s.Contact)).ToList()
-            : db.Categories.OrderBy(c => c.Name).Select(c => new LookupRow(c.Id, c.Name, null)).ToList();
+            ? await db.Suppliers.AsNoTracking().OrderBy(s => s.Name)
+                .Select(s => new LookupRow(s.Id, s.Name, s.Contact)).ToListAsync(ct)
+            : await db.Categories.AsNoTracking().OrderBy(c => c.Name)
+                .Select(c => new LookupRow(c.Id, c.Name, null)).ToListAsync(ct);
     }
 
-    public void SaveLookup(bool suppliers, int? id, string name, string contact)
+    public async Task SaveLookupAsync(bool suppliers, int? id, string name, string contact, CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        RequireAccount(db, adminOnly: true);
+        await using var db = StoreDatabase.Open();
+        await RequireAccountAsync(db, adminOnly: true, ct);
         name = RequiredText(name, 100, "Tên");
         contact = contact.Trim();
         if (contact.Length > 150)
@@ -93,7 +188,7 @@ internal sealed partial class StoreSession
 
         if (suppliers)
         {
-            var supplier = id is int key ? db.Suppliers.Find(key) : new Supplier();
+            var supplier = id is int key ? await db.Suppliers.FindAsync([key], ct) : new Supplier();
             if (supplier is null) throw new StoreRuleException("Nhà cung cấp không còn tồn tại.");
             supplier.Name = name;
             supplier.Contact = contact.Length == 0 ? null : contact;
@@ -101,71 +196,77 @@ internal sealed partial class StoreSession
         }
         else
         {
-            var category = id is int key ? db.Categories.Find(key) : new Category();
+            var category = id is int key ? await db.Categories.FindAsync([key], ct) : new Category();
             if (category is null) throw new StoreRuleException("Danh mục không còn tồn tại.");
             category.Name = name;
             if (!id.HasValue) db.Categories.Add(category);
         }
-        db.SaveChanges();
+        await db.SaveChangesAsync(ct);
     }
 
-    public void DeleteLookup(bool suppliers, int id)
+    public async Task DeleteLookupAsync(bool suppliers, int id, CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        RequireAccount(db, adminOnly: true);
-        bool used = suppliers ? db.Products.Any(p => p.SupplierId == id) : db.Products.Any(p => p.CategoryId == id);
+        await using var db = StoreDatabase.Open();
+        await RequireAccountAsync(db, adminOnly: true, ct);
+        bool used = suppliers
+            ? await db.Products.AnyAsync(p => p.SupplierId == id, ct)
+            : await db.Products.AnyAsync(p => p.CategoryId == id, ct);
         if (used) throw new StoreRuleException("Mục này đã được dùng bởi sản phẩm và cần giữ để truy xuất lịch sử.");
 
         if (suppliers)
         {
-            var supplier = db.Suppliers.Find(id) ?? throw new StoreRuleException("Nhà cung cấp không còn tồn tại.");
+            var supplier = await db.Suppliers.FindAsync([id], ct)
+                ?? throw new StoreRuleException("Nhà cung cấp không còn tồn tại.");
             db.Suppliers.Remove(supplier);
         }
         else
         {
-            var category = db.Categories.Find(id) ?? throw new StoreRuleException("Danh mục không còn tồn tại.");
+            var category = await db.Categories.FindAsync([id], ct)
+                ?? throw new StoreRuleException("Danh mục không còn tồn tại.");
             db.Categories.Remove(category);
         }
-        db.SaveChanges();
+        await db.SaveChangesAsync(ct);
     }
 
-    public void SaveProduct(int? id, string sku, string name, int categoryId, int supplierId, decimal price)
+    public async Task SaveProductAsync(int? id, string sku, string name, int categoryId, int supplierId,
+        decimal price, CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        RequireAccount(db, adminOnly: true);
+        await using var db = StoreDatabase.Open();
+        await RequireAccountAsync(db, adminOnly: true, ct);
         sku = RequiredText(sku, 32, "Mã SKU");
         name = RequiredText(name, 120, "Tên sản phẩm");
         if (price < 0 || price > MaxMoney || decimal.Round(price, 2) != price)
             throw new StoreRuleException("Giá phải không âm, tối đa hai chữ số thập phân.");
-        if (!db.Categories.Any(c => c.Id == categoryId) || !db.Suppliers.Any(s => s.Id == supplierId))
+        if (!await db.Categories.AnyAsync(c => c.Id == categoryId, ct) ||
+            !await db.Suppliers.AnyAsync(s => s.Id == supplierId, ct))
             throw new StoreRuleException("Hãy chọn danh mục và nhà cung cấp hợp lệ.");
 
-        var product = id is int key ? FindProduct(db, key) : new Product { IsActive = true };
+        var product = id is int key ? await FindProductAsync(db, key, ct) : new Product { IsActive = true };
         product.Sku = sku;
         product.Name = name;
         product.CategoryId = categoryId;
         product.SupplierId = supplierId;
         product.UnitPrice = price;
         if (!id.HasValue) db.Products.Add(product);
-        db.SaveChanges();
+        await db.SaveChangesAsync(ct);
     }
 
-    public void DeleteProduct(int id)
+    public async Task DeleteProductAsync(int id, CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        RequireAccount(db, adminOnly: true);
-        var product = FindProduct(db, id);
+        await using var db = StoreDatabase.Open();
+        await RequireAccountAsync(db, adminOnly: true, ct);
+        var product = await FindProductAsync(db, id, ct);
         if (product.StockQuantity != 0)
             throw new StoreRuleException("Hãy đưa tồn kho về 0 trước khi ngừng bán sản phẩm.");
         product.IsActive = false;
-        db.SaveChanges();
+        await db.SaveChangesAsync(ct);
     }
 
-    public void AdjustStock(int productId, int delta, string reason)
+    public async Task AdjustStockAsync(int productId, int delta, string reason, CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        var actor = RequireAccount(db, adminOnly: true);
-        var product = FindProduct(db, productId);
+        await using var db = StoreDatabase.Open();
+        var actor = await RequireAccountAsync(db, adminOnly: true, ct);
+        var product = await FindProductAsync(db, productId, ct);
         reason = RequiredText(reason, 200, "Ghi chú");
         long balance = (long)product.StockQuantity + delta;
         if (delta == 0 || balance < 0 || balance > int.MaxValue)
@@ -173,13 +274,13 @@ internal sealed partial class StoreSession
 
         product.StockQuantity = (int)balance;
         db.StockHistories.Add(StockEntry(product, actor.Id, delta, reason, DateTime.UtcNow));
-        db.SaveChanges();
+        await db.SaveChangesAsync(ct);
     }
 
-    public Receipt CompleteSale(IReadOnlyCollection<CartLine> cart)
+    public async Task<Receipt> CompleteSaleAsync(IReadOnlyCollection<CartLine> cart, CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        var actor = RequireAccount(db);
+        await using var db = StoreDatabase.Open();
+        var actor = await RequireAccountAsync(db, ct: ct);
         if (actor.Role != Accounts.Staff)
             throw new StoreRuleException("Chỉ tài khoản Staff được tạo đơn bán.");
 
@@ -191,7 +292,7 @@ internal sealed partial class StoreSession
         db.Sales.Add(sale);
         foreach (var item in cart.OrderBy(l => l.ProductId))
         {
-            var product = FindProduct(db, item.ProductId);
+            var product = await FindProductAsync(db, item.ProductId, ct);
             if (product.UnitPrice != item.UnitPrice)
                 throw new StoreRuleException($"Giá {product.Name} đã đổi. Hãy cập nhật lại sản phẩm trong giỏ.");
             if (item.Quantity > product.StockQuantity)
@@ -213,7 +314,7 @@ internal sealed partial class StoreSession
         }
 
         // SQL Server commits all inserts and rowversion-checked stock updates together.
-        db.SaveChanges();
+        await db.SaveChangesAsync(ct);
         return new Receipt(sale.Id, sale.Total);
     }
 
@@ -224,8 +325,8 @@ internal sealed partial class StoreSession
             BalanceAfter = product.StockQuantity, Reason = reason, ChangedAtUtc = time
         };
 
-    private static Product FindProduct(StoreContext db, int id)
-        => db.Products.SingleOrDefault(p => p.Id == id && p.IsActive)
+    private static async Task<Product> FindProductAsync(StoreContext db, int id, CancellationToken ct)
+        => await db.Products.SingleOrDefaultAsync(p => p.Id == id && p.IsActive, ct)
             ?? throw new StoreRuleException("Sản phẩm không còn bán.");
 
     private static string RequiredText(string value, int maxLength, string label)

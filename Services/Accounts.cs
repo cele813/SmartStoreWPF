@@ -16,16 +16,17 @@ internal static class Accounts
     public const string Staff = "Staff";
     private static readonly PasswordHasher<Account> Hasher = new();
 
-    public static bool NeedsSetup()
+    public static async Task<bool> NeedsSetupAsync(CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        return !db.Accounts.Any();
+        await using var db = StoreDatabase.Open();
+        return !await db.Accounts.AsNoTracking().AnyAsync(ct);
     }
 
-    public static StoreSession SignIn(string username, string password)
+    public static async Task<StoreSession> SignInAsync(string username, string password, CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        var account = db.Accounts.SingleOrDefault(a => a.NormalizedUsername == Normalize(username));
+        await using var db = StoreDatabase.Open();
+        var account = await db.Accounts.AsNoTracking()
+            .SingleOrDefaultAsync(a => a.NormalizedUsername == Normalize(username), ct);
         if (account is null || !account.IsActive ||
             Hasher.VerifyHashedPassword(account, account.PasswordHash, password) == PasswordVerificationResult.Failed)
             throw new StoreRuleException("Sai tên đăng nhập, mật khẩu hoặc tài khoản đã bị khóa.");
@@ -33,19 +34,20 @@ internal static class Accounts
         return new StoreSession(account.Id);
     }
 
-    public static void CreateFirstAdmin(string username, string fullName, string password)
+    public static async Task CreateFirstAdminAsync(string username, string fullName, string password, CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        using var transaction = db.Database.BeginTransaction(IsolationLevel.Serializable);
-        if (db.Accounts.Any())
+        await using var db = StoreDatabase.Open();
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        if (await db.Accounts.AnyAsync(ct))
             throw new StoreRuleException("Cửa hàng đã được thiết lập.");
 
-        AddAccount(db, username, fullName, password, Admin);
-        db.SaveChanges();
-        transaction.Commit();
+        await AddAccountAsync(db, username, fullName, password, Admin, ct);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
     }
 
-    internal static void AddAccount(StoreContext db, string username, string fullName, string password, string role)
+    internal static async Task AddAccountAsync(StoreContext db, string username, string fullName, string password,
+        string role, CancellationToken ct = default)
     {
         ValidateRole(role);
         username = username.Trim();
@@ -54,7 +56,7 @@ internal static class Accounts
             throw new StoreRuleException("Tên đăng nhập cần 3–32 ký tự gồm chữ cái, số, dấu chấm, gạch dưới hoặc gạch ngang.");
 
         string normalized = Normalize(username);
-        if (db.Accounts.Any(a => a.NormalizedUsername == normalized))
+        if (await db.Accounts.AnyAsync(a => a.NormalizedUsername == normalized, ct))
             throw new StoreRuleException("Tên đăng nhập đã tồn tại.");
 
         var account = new Account
@@ -95,56 +97,58 @@ internal static class Accounts
 
 internal sealed partial class StoreSession(int accountId)
 {
-    public AccountRow CurrentAccount()
+    public async Task<AccountRow> CurrentAccountAsync(CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        var account = RequireAccount(db);
+        await using var db = StoreDatabase.Open();
+        var account = await RequireAccountAsync(db, ct: ct);
         return new AccountRow(account.Id, account.Username, account.FullName, account.Role, account.IsActive);
     }
 
-    public List<AccountRow> ListAccounts()
+    public async Task<List<AccountRow>> ListAccountsAsync(CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        RequireAccount(db, adminOnly: true);
-        return db.Accounts.OrderBy(a => a.Username)
-            .Select(a => new AccountRow(a.Id, a.Username, a.FullName, a.Role, a.IsActive)).ToList();
+        await using var db = StoreDatabase.Open();
+        await RequireAccountAsync(db, adminOnly: true, ct);
+        return await db.Accounts.AsNoTracking().OrderBy(a => a.Username)
+            .Select(a => new AccountRow(a.Id, a.Username, a.FullName, a.Role, a.IsActive))
+            .ToListAsync(ct);
     }
 
-    public void CreateAccount(string username, string fullName, string password, string role)
+    public async Task CreateAccountAsync(string username, string fullName, string password, string role, CancellationToken ct = default)
     {
-        using var db = StoreDatabase.Open();
-        using var transaction = db.Database.BeginTransaction(IsolationLevel.Serializable);
-        RequireAccount(db, adminOnly: true);
-        Accounts.AddAccount(db, username, fullName, password, role);
-        db.SaveChanges();
-        transaction.Commit();
+        await using var db = StoreDatabase.Open();
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        await RequireAccountAsync(db, adminOnly: true, ct);
+        await Accounts.AddAccountAsync(db, username, fullName, password, role, ct);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
     }
 
-    public void UpdateAccount(int id, string fullName, string role, bool isActive, string newPassword)
+    public async Task UpdateAccountAsync(int id, string fullName, string role, bool isActive, string newPassword, CancellationToken ct = default)
     {
         Accounts.ValidateRole(role);
 
-        using var db = StoreDatabase.Open();
-        using var transaction = db.Database.BeginTransaction(IsolationLevel.Serializable);
-        var actor = RequireAccount(db, adminOnly: true);
+        await using var db = StoreDatabase.Open();
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        var actor = await RequireAccountAsync(db, adminOnly: true, ct);
 
         if (actor.Id == id && (role != actor.Role || !isActive))
             throw new StoreRuleException("Bạn không thể đổi vai trò hoặc khóa tài khoản mình đang dùng.");
 
-        var account = db.Accounts.Find(id)
+        var account = await db.Accounts.FindAsync([id], ct)
             ?? throw new StoreRuleException("Tài khoản không còn tồn tại.");
         account.FullName = Accounts.ValidateFullName(fullName);
         account.Role = role;
         account.IsActive = isActive;
         if (newPassword.Length != 0)
             Accounts.SetPassword(account, newPassword);
-        db.SaveChanges();
-        transaction.Commit();
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
     }
 
-    private Account RequireAccount(StoreContext db, bool adminOnly = false)
+    private async Task<Account> RequireAccountAsync(StoreContext db, bool adminOnly = false, CancellationToken ct = default)
     {
-        var account = db.Accounts.SingleOrDefault(a => a.Id == accountId && a.IsActive)
+        var account = await db.Accounts.AsNoTracking()
+            .SingleOrDefaultAsync(a => a.Id == accountId && a.IsActive, ct)
             ?? throw new StoreRuleException("Tài khoản không còn hoạt động. Vui lòng đăng xuất.");
         if (adminOnly && account.Role != Accounts.Admin)
             throw new StoreRuleException("Thao tác này yêu cầu quyền Admin.");
